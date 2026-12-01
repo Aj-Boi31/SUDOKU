@@ -212,6 +212,87 @@ function isBoardFull() {
   return true;
 }
 
+/* ---- ANY VALID SOLUTION ----
+   A puzzle can have many solutions, so a move is judged by whether the puzzle can still be finished,
+   not by whether it matches the one answer the generator happened to keep. `solution` always holds a
+   full grid that fits the clues and everything the player has entered, for as long as one exists. */
+
+/* Finds a full grid that extends `b` (0 = empty). Returns the grid, null if none exists, or undefined
+   if the search was cut off, in which case callers give the player the benefit of the doubt. */
+function findCompletion(b, maxNodes = 200000) {
+  const rows = Array(9).fill(0), cols = Array(9).fill(0), boxes = Array(9).fill(0);
+  const g = b.map(row => row.slice());
+  const empty = [];
+  for (let r = 0; r < 9; r++) {
+    for (let c = 0; c < 9; c++) {
+      const v = g[r][c];
+      if (!v) { empty.push([r, c]); continue; }
+      const bit = 1 << v, bi = Math.floor(r / 3) * 3 + Math.floor(c / 3);
+      if ((rows[r] | cols[c] | boxes[bi]) & bit) return null;   // the same digit already appears twice in a row, column or box
+      rows[r] |= bit; cols[c] |= bit; boxes[bi] |= bit;
+    }
+  }
+  const countBits = m => { let n = 0; while (m) { m &= m - 1; n++; } return n; };
+  let nodes = 0, cutOff = false;
+  function search() {
+    if (++nodes > maxNodes) { cutOff = true; return false; }
+    let best = null, bestMask = 0, bestCount = 10;
+    for (const [r, c] of empty) {
+      if (g[r][c]) continue;
+      const mask = ~(rows[r] | cols[c] | boxes[Math.floor(r / 3) * 3 + Math.floor(c / 3)]) & 0x3FE;
+      const count = countBits(mask);
+      if (count < bestCount) { best = [r, c]; bestMask = mask; bestCount = count; if (count <= 1) break; }
+    }
+    if (!best) return true;   // nothing left to fill
+    if (bestCount === 0) return false;
+    const [r, c] = best, bi = Math.floor(r / 3) * 3 + Math.floor(c / 3);
+    for (let v = 1; v <= 9; v++) {
+      if (!(bestMask & (1 << v))) continue;
+      const bit = 1 << v;
+      g[r][c] = v; rows[r] |= bit; cols[c] |= bit; boxes[bi] |= bit;
+      if (search()) return true;
+      g[r][c] = 0; rows[r] &= ~bit; cols[c] &= ~bit; boxes[bi] &= ~bit;
+      if (cutOff) return false;
+    }
+    return false;
+  }
+  if (search()) return g;
+  return cutOff ? undefined : null;
+}
+
+/* Does digit n at (r, c) repeat another n in its row, column or box? */
+function repeatsInUnit(r, c, n) {
+  for (let i = 0; i < 9; i++) {
+    if (i !== c && board[r][i] === n) return true;
+    if (i !== r && board[i][c] === n) return true;
+  }
+  const br = Math.floor(r / 3) * 3, bc = Math.floor(c / 3) * 3;
+  for (let i = 0; i < 3; i++)
+    for (let j = 0; j < 3; j++)
+      if ((br + i !== r || bc + j !== c) && board[br + i][bc + j] === n) return true;
+  return false;
+}
+
+let reconciledFor = { key: '', ok: true };   // last board that needed a search, so repeated renders don't repeat it
+
+/* Keep `solution` in step with what the player has entered. Returns false only when the puzzle can no
+   longer be finished, which means the latest entry is a real mistake. */
+function reconcileSolution() {
+  if (!board.length || !solution.length) return true;
+  let fits = true;
+  for (let r = 0; r < 9 && fits; r++)
+    for (let c = 0; c < 9; c++)
+      if (board[r][c] !== 0 && board[r][c] !== solution[r][c]) { fits = false; break; }
+  if (fits) return true;
+  const key = board.map(row => row.join('')).join('');
+  if (key === reconciledFor.key) return reconciledFor.ok;
+  const found = findCompletion(board);
+  if (found) solution = found;
+  const ok = found !== null;   // undefined (search cut off) counts as fine
+  reconciledFor = { key, ok };
+  return ok;
+}
+
 function showBlindError() {
   const boardEl = document.getElementById('board');
   if (boardEl) {
@@ -498,6 +579,7 @@ function startNewGame() {
 /* ---- RENDER ---- */
 function renderBoard() {
   if (!board.length) return;
+  reconcileSolution();   // so a valid alternative to the generator's answer is never drawn as an error
   const el = document.getElementById('board');
   el.innerHTML = '';
   for (let r = 0; r < 9; r++) {
@@ -604,6 +686,7 @@ function enterNum(n) {
     else notes[r][c].add(n);
   } else {
     history.push({ type: 'val', r, c, prev: board[r][c], notes: new Set(notes[r][c]) });
+    const finishableBefore = reconcileSolution();   // could the puzzle still be finished before this move?
     board[r][c] = n;
     notes[r][c].clear();
     if (n !== 0) {
@@ -622,7 +705,10 @@ function enterNum(n) {
         else showBlindError();
       }
     } else {
-      if (n !== 0 && n !== solution[r][c]) {
+      // A mistake is a move that makes a finishable puzzle unfinishable. If it was already stuck from an
+      // earlier bad move, only a digit that repeats in its row, column or box counts, so one bad move
+      // is not charged again for every move after it.
+      if (n !== 0 && (finishableBefore ? !reconcileSolution() : repeatsInUnit(r, c, n))) {
         mistakes++;
         updateMistakeDots();
         if (mistakes >= 3) {
@@ -665,10 +751,18 @@ function enterNum(n) {
   }
 }
 
+/* Solved means a full board where no digit repeats in any row, column or box. The clues cannot be
+   edited, so this is a valid solution of the puzzle, whether or not it is the one the generator kept. */
 function isSolved() {
-  for (let r = 0; r < 9; r++)
-    for (let c = 0; c < 9; c++)
-      if (board[r][c] !== solution[r][c]) return false;
+  if (!isBoardFull()) return false;
+  const rows = Array(9).fill(0), cols = Array(9).fill(0), boxes = Array(9).fill(0);
+  for (let r = 0; r < 9; r++) {
+    for (let c = 0; c < 9; c++) {
+      const bit = 1 << board[r][c], bi = Math.floor(r / 3) * 3 + Math.floor(c / 3);
+      if ((rows[r] | cols[c] | boxes[bi]) & bit) return false;
+      rows[r] |= bit; cols[c] |= bit; boxes[bi] |= bit;
+    }
+  }
   return true;
 }
 
@@ -734,7 +828,9 @@ function hint() {
   if (!gameActive || hints <= 0) return;
   if (!selected) return;
   const [r, c] = selected;
-  if (given[r][c] || board[r][c] === solution[r][c]) return;
+  if (given[r][c]) return;
+  reconcileSolution();   // so the hint fits what the player has already entered
+  if (board[r][c] === solution[r][c]) return;
   hints--;
   document.getElementById('hints-left').textContent = hints;
   const n = solution[r][c];
