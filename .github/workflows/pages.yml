@@ -2,8 +2,9 @@
 # password. That file is created here at deploy time, so the password is never committed.
 #
 # Preferred setup, short-lived passwords: the workflow asks Metered for a credential that expires
-# in 48 hours and publishes only that. A schedule redeploys every 12 hours, so the live page always
-# has at least 36 hours left on its credential and the permanent password never appears on it.
+# in 7 days and publishes only that. A schedule redeploys once a day, so the relay survives several
+# failed deploys in a row and the permanent password never appears on the live page. Once a day also
+# keeps the number of live credentials small: Metered plans limit how many can exist at once.
 #   Repo Settings > Secrets and variables > Actions > New repository secret:
 #     METERED_DOMAIN       your app's Metered domain (Metered dashboard > Developers), e.g. yourapp.metered.live
 #     METERED_SECRET_KEY   the Secret key from the same Developers page. It stays in GitHub and is
@@ -15,8 +16,12 @@
 # Also needed once: Repo Settings > Pages > Build and deployment > Source: GitHub Actions.
 # If neither setup is present the site still deploys, with direct connections only.
 #
+# Publishing sometimes fails because GitHub cannot find the package it was just given, so it is
+# uploaded again and published a second time. To check that retry works, run the workflow by hand
+# with "test_retry" ticked: the first publish is then made to fail on purpose.
+#
 # GitHub pauses scheduled workflows in a public repo after 60 days without repo activity. If that
-# happens the relay stops working within 48 hours; re-enable the workflow on the Actions tab.
+# happens the relay stops working within 7 days; re-enable the workflow on the Actions tab.
 
 name: Deploy to GitHub Pages
 
@@ -24,8 +29,13 @@ on:
   push:
     branches: [main]
   schedule:
-    - cron: "17 5,17 * * *"
+    - cron: "17 5 * * *"
   workflow_dispatch:
+    inputs:
+      test_retry:
+        description: "Make the first publish fail, to check that the retry works"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -42,7 +52,7 @@ jobs:
     runs-on: ubuntu-latest
     environment:
       name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+      url: ${{ steps.deployment.outputs.page_url || steps.retry.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
 
@@ -61,8 +71,9 @@ jobs:
             reply=$(curl -sS -m 30 --fail-with-body -X POST \
               "https://${METERED_DOMAIN}/api/v1/turn/credential?secretKey=${METERED_SECRET_KEY}" \
               -H 'Content-Type: application/json' \
-              -d '{"expiryInSeconds": 172800, "label": "sudoku-deploy"}') || {
+              -d '{"expiryInSeconds": 604800, "label": "sudoku-deploy"}') || {
               echo "Metered would not create a credential. Check the METERED_DOMAIN and METERED_SECRET_KEY secrets."
+              echo "Metered said: $(printf '%s' "$reply" | head -c 300)"
               exit 1
             }
             RELAY_REPLY="$reply" python3 .github/scripts/relay_config.py _site/relay-config.js || exit 1
@@ -70,7 +81,7 @@ jobs:
               echo "The generated relay-config.js is not valid JavaScript."
               exit 1
             fi
-            echo "Created a 48-hour relay credential."
+            echo "Created a 7-day relay credential."
             # A new credential takes up to 2 minutes to reach every TURN server, so wait before publishing it
             sleep 120
           elif [ -n "$RELAY_CONFIG_JS" ]; then
@@ -88,9 +99,32 @@ jobs:
 
       - uses: actions/configure-pages@v5
 
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/upload-pages-artifact@v5
         with:
           path: _site
 
-      - id: deployment
+      - name: Publish
+        id: deployment
+        continue-on-error: true
         uses: actions/deploy-pages@v5
+        with:
+          artifact_name: ${{ inputs.test_retry && 'missing-on-purpose' || 'github-pages' }}
+
+      - name: Wait before retrying
+        if: steps.deployment.outcome == 'failure'
+        run: sleep 90
+
+      # A second artifact needs its own name: two with the same name in one run make publishing fail
+      - name: Upload the site again
+        if: steps.deployment.outcome == 'failure'
+        uses: actions/upload-pages-artifact@v5
+        with:
+          name: github-pages-retry
+          path: _site
+
+      - name: Publish again
+        id: retry
+        if: steps.deployment.outcome == 'failure'
+        uses: actions/deploy-pages@v5
+        with:
+          artifact_name: github-pages-retry
